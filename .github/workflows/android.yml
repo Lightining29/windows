@@ -1,0 +1,124 @@
+name: Cloud Android Emulator
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: 'Session duration after setup (15-300 minutes)'
+        required: true
+        default: '120'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-android-emulator
+  cancel-in-progress: false
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate settings
+        env:
+          MINUTES: ${{ inputs.session_minutes }}
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          VNC_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
+        run: |
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || [ "$MINUTES" -lt 15 ] || [ "$MINUTES" -gt 300 ]; then
+            echo "Session duration must be an integer from 15 to 300."
+            exit 1
+          fi
+          if [ -z "$TS_KEY" ]; then
+            echo "Add TAILSCALE_AUTH_KEY to repository secrets."
+            exit 1
+          fi
+          if [ -z "$VNC_PASSWORD" ]; then
+            echo "Add RUSTDESK_PASSWORD to repository secrets (used as VNC password)."
+            exit 1
+          fi
+
+      - name: Enable KVM and install display/VNC tools
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          else
+            echo "::warning::/dev/kvm not found; emulator will run slower."
+          fi
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11vnc novnc websockify openbox socat
+
+      - name: Connect Tailscale
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey="$TS_KEY" --hostname="cloud-android"
+          TS_IP=$(tailscale ip -4)
+          echo "TAILSCALE_IP=$TS_IP" >> "$GITHUB_ENV"
+
+      - name: Install Android system image and start emulator
+        env:
+          VNC_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
+        run: |
+          SDK_BIN="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$SDK_BIN/sdkmanager" --licenses > /dev/null || true
+          "$SDK_BIN/sdkmanager" "platform-tools" "platforms;android-34" "system-images;android-34;google_apis_playstore;x86_64"
+
+          echo "no" | "$SDK_BIN/avdmanager" create avd \
+            -n cloud_android \
+            -k "system-images;android-34;google_apis_playstore;x86_64" \
+            -d "pixel_6" \
+            --force
+
+          Xvfb :99 -screen 0 1280x800x24 &
+          export DISPLAY=:99
+          sleep 2
+          openbox &
+
+          nohup "$ANDROID_HOME/emulator/emulator" \
+            -avd cloud_android \
+            -gpu swiftshader_indirect \
+            -no-audio \
+            -no-boot-anim \
+            -no-snapshot \
+            > /tmp/emulator.log 2>&1 &
+
+          echo "Waiting for Android to boot..."
+          "$ANDROID_HOME/platform-tools/adb" wait-for-device
+          until [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; do
+            sleep 3
+          done
+          echo "Android booted."
+
+          x11vnc -display :99 -forever -shared -rfbport 5900 -passwd "$VNC_PASSWORD" -bg -o /tmp/x11vnc.log
+          nohup websockify --web=/usr/share/novnc/ 6080 localhost:5900 > /tmp/novnc.log 2>&1 &
+          nohup socat TCP-LISTEN:5555,fork,reuseaddr TCP:127.0.0.1:5555 > /tmp/adb-proxy.log 2>&1 &
+
+      - name: Session - connect now
+        env:
+          MINUTES: ${{ inputs.session_minutes }}
+        run: |
+          echo "=========================================="
+          echo "Cloud Android Emulator is READY"
+          echo "Web Browser (PC & Phone): http://$TAILSCALE_IP:6080/vnc.html"
+          echo "VNC Direct:               $TAILSCALE_IP:5900"
+          echo "ADB over Tailscale:       adb connect $TAILSCALE_IP:5555"
+          echo "Password:                 (your RUSTDESK_PASSWORD secret)"
+          echo "=========================================="
+
+          END_TIME=$(( $(date +%s) + MINUTES * 60 ))
+          while [ $(date +%s) -lt $END_TIME ]; do
+            REMAINING=$(( (END_TIME - $(date +%s) + 59) / 60 ))
+            echo "Session remaining: $REMAINING minutes."
+            sleep 60
+          done
+
+      - name: Disconnect and clean up
+        if: always()
+        run: |
+          sudo tailscale logout || true
+          echo "Session ended."
