@@ -2,12 +2,14 @@
 # All unpacked source files are included in the companion source package.
 name: TECH Decode Cloud PC - Windows 2022
 on:
+  schedule:
+    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       session_minutes:
         description: 'Session duration after setup (15-300 minutes)'
         required: true
-        default: '120'
+        default: '300'
         type: string
 permissions:
   contents: read
@@ -323,7 +325,7 @@ jobs:
           Remove-Item $zip -Force
       - name: Validate settings and scripts
         env:
-          MINUTES: ${{ inputs.session_minutes }}
+          MINUTES: ${{ inputs.session_minutes || '300' }}
           TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
           RD_PASSWORD: ${{ secrets.RUSTDESK_PASSWORD }}
         run: |
@@ -341,6 +343,20 @@ jobs:
       - name: Install desktop experience
         timeout-minutes: 8
         run: .\scripts\Install-Desktop.ps1
+      - name: Restore saved user data
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            C:\CloudData
+            C:\Users\runneradmin\Documents
+            C:\Users\runneradmin\.vscode
+          key: win-cloud-pc-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            win-cloud-pc-
+      - name: Install VS Code
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\CloudData | Out-Null
+          choco install vscode -y --no-progress
       - name: Connect Tailscale and RustDesk
         timeout-minutes: 20
         env:
@@ -350,7 +366,7 @@ jobs:
         run: .\scripts\Setup-Remote.ps1
       - name: Session - connect now
         env:
-          MINUTES: ${{ inputs.session_minutes }}
+          MINUTES: ${{ inputs.session_minutes || '300' }}
         run: |
           Write-Host 'TECH Decode Cloud PC'
           Write-Host "RustDesk direct address: $env:TAILSCALE_IP`:21118"
@@ -371,3 +387,12 @@ jobs:
           Unregister-ScheduledTask -TaskName TechDecodeWelcome -Confirm:$false -ErrorAction SilentlyContinue
           Write-Host 'Session ended. The hosted runner and its files are temporary.'
           exit 0
+      - name: Save user data to cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\CloudData
+            C:\Users\runneradmin\Documents
+            C:\Users\runneradmin\.vscode
+          key: win-cloud-pc-${{ github.run_id }}-${{ github.run_attempt }}
